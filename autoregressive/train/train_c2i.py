@@ -190,6 +190,15 @@ def main(args):
             z_indices = x.reshape(x.shape[0], -1)
             c_indices = y.reshape(-1)
             assert z_indices.shape[0] == c_indices.shape[0]
+
+            if train_steps == 0 and rank == 0:
+                print("DEBUG x shape:", x.shape, x.dtype)
+                print("DEBUG y shape:", y.shape, y.dtype)
+                print("DEBUG z_indices shape:", z_indices.shape, z_indices.dtype)
+                print("DEBUG z_indices min/max:", z_indices.min().item(), z_indices.max().item())
+                print("DEBUG c_indices shape:", c_indices.shape, c_indices.dtype)
+
+
             with torch.cuda.amp.autocast(dtype=ptdtype):  
                 _, loss = model(cond_idx=c_indices, idx=z_indices[:,:-1], targets=z_indices)
             # backward pass, with gradient scaling if training in fp16         

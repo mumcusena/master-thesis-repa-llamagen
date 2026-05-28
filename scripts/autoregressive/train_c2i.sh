@@ -1,6 +1,8 @@
 # !/bin/bash
 set -x
 
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PWD"
+
 torchrun \
 --nnodes=$nnodes --nproc_per_node=$nproc_per_node --node_rank=$node_rank \
 --master_addr=$master_addr --master_port=$master_port \
