@@ -1,0 +1,63 @@
+use_repa: true
+repa:
+  align_layer: 8
+  lambda_align: 2.0
+  mask: diagonal
+  reduce: per_position
+data:
+  shards_root: /export/scratch/ra23mar/data/imagenet_dual_latents_wds_train
+  num_workers: 4
+  shuffle_buffer: 1000
+  d_dino: 1024
+  seq_len: 256
+model:
+  variant: GPT-B
+  vocab_size: 16384
+  num_classes: 1000
+  cls_token_num: 1
+  class_dropout_prob: 0.1
+optim:
+  per_gpu_batch_size: 32
+  lr: 0.0001
+  weight_decay: 0.05
+  betas:
+  - 0.9
+  - 0.95
+  grad_clip: 1.0
+  warmup_steps: 1000
+  max_steps: 200000
+  schedule: constant
+  cosine_decay_to: 0.1
+train:
+  log_every: 50
+  ckpt_every: 10000
+  ckpt_dir: /export/scratch/ra94len/llamagen_checkpoints
+  seed: 0
+  amp: false
+eval:
+  enabled: true
+  sample_every: 5000
+  fid_every: 10000
+  fid_samples: 1000
+  fid_batch_size: 4
+  fid_stats_name: imagenet256_val10k
+  cfg_scale_samples: 4.0
+  cfg_scale_fid: 1.5
+  sample_classes:
+  - 207
+  - 360
+  - 387
+  - 933
+  - 980
+  - 250
+  - 417
+  - 33
+  sample_seed: 0
+  fid_seed: 1
+  vq_ckpt: /export/home/ra94len/projects/LlamaGen/pretrained_models/vq_ds16_c2i.pt
+  eval_dir: /export/scratch/ra94len/llamagen_eval_outputs
+  sample_at_step_zero: true
+  fid_at_step_zero: false
+wandb:
+  project: repa-llamagen
+  entity: null

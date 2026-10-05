@@ -2,6 +2,20 @@
 
 This module is self-contained. Run `python repa_loss.py` to execute the
 self-test on synthetic data.
+
+LOSS CONVENTION (updated):
+    The alignment loss is `1 - cosine_similarity`, so it lives in [0, 2]:
+        0  = perfectly aligned (cos sim = +1)
+        1  = orthogonal        (cos sim =  0)
+        2  = anti-aligned      (cos sim = -1)
+    This makes the total training loss (lm + lambda * align) always >= lm,
+    with equality only at perfect alignment. Equivalent up to a constant to
+    the original REPA's negative-cosine form (identical gradients), but
+    easier to read on a loss curve.
+
+    forward() also returns the raw mean cosine similarity (in [-1, 1]) as a
+    second value, purely for logging. Higher = more aligned. This is the
+    intuitive quantity to watch (mirrors REPA paper's Figure 4).
 """
 from __future__ import annotations
 
@@ -43,6 +57,13 @@ class MaskedRepaLoss(nn.Module):
                  then across rows. Each AR position contributes equally.
                  'pairs' takes a flat mean over surviving pairs; with prefix
                  masking, later positions dominate.
+
+    forward() returns a tuple (loss, cos_sim):
+        loss:    scalar in [0, 2]; 1 - mean masked cosine similarity.
+                 Lower = more aligned. This is what you optimize.
+        cos_sim: scalar in [-1, 1]; the raw mean masked cosine similarity.
+                 Higher = more aligned. For logging only (do NOT add to the
+                 training objective).
     """
 
     def __init__(
@@ -68,11 +89,18 @@ class MaskedRepaLoss(nn.Module):
         self.mask_fn = MASKS[mask]
         self.reduce = reduce
 
-    def forward(self, h_ar: torch.Tensor, y_dino: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, h_ar: torch.Tensor, y_dino: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         h_ar:   (B, N, d_ar)    AR hidden states at the chosen layer.
         y_dino: (B, N, d_dino)  Clean-image DINO patch features.
-        Returns: scalar loss (lower = more aligned).
+
+        Returns:
+            loss:    scalar in [0, 2], = 1 - mean masked cosine similarity.
+                     Lower = more aligned. Optimize this.
+            cos_sim: scalar in [-1, 1], the raw mean masked cosine similarity.
+                     Higher = more aligned. Log this; do not optimize it.
         """
         # Shape checks. These cost nothing and save hours of debugging.
         assert h_ar.dim() == 3, f"h_ar must be (B, N, d_ar), got {tuple(h_ar.shape)}"
@@ -98,7 +126,7 @@ class MaskedRepaLoss(nn.Module):
         if self.reduce == "pairs":
             # Flat mean across all valid pairs.
             denom = m.sum().clamp_min(1.0)
-            loss = -(sim * m).sum(dim=(1, 2)).mean() / denom
+            cos_sim = (sim * m).sum(dim=(1, 2)).mean() / denom
         else:  # 'per_position'
             # Within each AR row, average over the row's valid targets.
             # Then average across rows and batch.
@@ -106,9 +134,14 @@ class MaskedRepaLoss(nn.Module):
             row_sum = (sim * m.unsqueeze(0)).sum(dim=2)    # (B, N) sum per row
             row_mean = row_sum / row_count.unsqueeze(0)    # (B, N)
             # Average over positions (every row has at least 1 target for our masks).
-            loss = -row_mean.mean()
+            cos_sim = row_mean.mean()
 
-        return loss
+        # Shift to [0, 2]: loss = 1 - cosine similarity.
+        # Gradients are identical to the old -(cosine) form (constant offset),
+        # but the total loss can no longer dip below the LM term.
+        loss = 1.0 - cos_sim
+
+        return loss, cos_sim.detach()
 
 
 # ---------- self-test ----------
@@ -126,26 +159,29 @@ def _self_test():
     print(f"Inputs: h {tuple(h.shape)}, y {tuple(y.shape)}")
     print()
 
-    print("Per-position reduction:")
+    print("Per-position reduction:   loss in [0, 2], cos_sim in [-1, 1]")
     for name in ("prefix", "diagonal", "full"):
         loss_mod = MaskedRepaLoss(d_ar, d_dino, mask=name, reduce="per_position")
-        out = loss_mod(h, y)
+        out, cos = loss_mod(h, y)
         out.backward()
         assert torch.isfinite(out), f"{name}: loss not finite"
         assert h.grad is not None and torch.isfinite(h.grad).all(), f"{name}: bad grad"
-        # Cosine sim is in [-1, 1], so loss is in [-1, 1].
-        assert -1.01 <= out.item() <= 1.01, f"{name}: out of bounds {out.item()}"
+        # loss = 1 - cos, cos in [-1, 1]  =>  loss in [0, 2].
+        assert -0.01 <= out.item() <= 2.01, f"{name}: loss out of bounds {out.item()}"
+        assert -1.01 <= cos.item() <= 1.01, f"{name}: cos out of bounds {cos.item()}"
+        # Consistency: loss should equal 1 - cos.
+        assert abs(out.item() - (1.0 - cos.item())) < 1e-5, f"{name}: loss != 1 - cos"
         h.grad = None
-        print(f"  {name:9s}  loss = {out.item():+.4f}")
+        print(f"  {name:9s}  loss = {out.item():.4f}   cos_sim = {cos.item():+.4f}")
 
     print()
     print("Flat-pair reduction:")
     for name in ("prefix", "diagonal", "full"):
         loss_mod = MaskedRepaLoss(d_ar, d_dino, mask=name, reduce="pairs")
-        out = loss_mod(h, y)
+        out, cos = loss_mod(h, y)
         out.backward()
         h.grad = None
-        print(f"  {name:9s}  loss = {out.item():+.4f}")
+        print(f"  {name:9s}  loss = {out.item():.4f}   cos_sim = {cos.item():+.4f}")
 
     print()
 

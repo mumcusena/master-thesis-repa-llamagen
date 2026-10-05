@@ -1,77 +1,63 @@
-# Single source of truth for both baseline and REPA training.
-#
-# IMPORTANT: change `use_repa` to switch between runs. EVERYTHING ELSE stays
-# identical between the two runs. This guarantees a fair comparison.
-
-# ---------------- The one knob that differs between runs ----------------
-use_repa: false                  # baseline = false, REPA = true
-
-# ---------------- REPA hyperparameters (only used if use_repa: true) ----
+use_repa: false
 repa:
-  align_layer: 8                 # which transformer block to hook (0-indexed)
-  lambda_align: 2.0              # weight on alignment loss; LlamaGen-REPA used 2.0
-  mask: prefix                   # one of: prefix, diagonal, full
-  reduce: per_position           # one of: per_position, pairs
-
-# ---------------- Data ----------------
+  align_layer: 8
+  lambda_align: 2.0
+  mask: prefix
+  reduce: per_position
 data:
   shards_root: /export/scratch/ra23mar/data/imagenet_dual_latents_wds_train
   num_workers: 4
   shuffle_buffer: 1000
-  d_dino: 1024                   # DINOv2-Large feature dim
-  seq_len: 256                   # number of image tokens (16x16 grid)
-
-# ---------------- Model ----------------
+  d_dino: 1024
+  seq_len: 256
 model:
-  variant: GPT-B                 # 111M params; LlamaGen's smallest c2i variant
-  vocab_size: 16384              # ds16 codebook size
-  num_classes: 1000              # ImageNet-1k
-  cls_token_num: 1               # 1 class slot for c2i
-  class_dropout_prob: 0.1        # CFG dropout
-
-# ---------------- Optimizer & schedule ----------------
+  variant: GPT-B
+  vocab_size: 16384
+  num_classes: 1000
+  cls_token_num: 1
+  class_dropout_prob: 0.1
 optim:
-  per_gpu_batch_size: 32         # from memory_probe.py: fits in 8.5 GB on Pascal
-  lr: 1.0e-4                     # original LlamaGen lr; supervisor wants this
+  per_gpu_batch_size: 32
+  lr: 0.0001
   weight_decay: 0.05
-  betas: [0.9, 0.95]
+  betas:
+  - 0.9
+  - 0.95
   grad_clip: 1.0
   warmup_steps: 1000
-  max_steps: 100000              # ~24h on 1x TITAN X
-  cosine_decay_to: 0.1           # final lr = 0.1 * peak lr (cosine)
-
-# ---------------- Bookkeeping ----------------
+  max_steps: 200000
+  schedule: constant
+  cosine_decay_to: 0.1
 train:
-  log_every: 50                  # log to wandb every N steps
-  ckpt_every: 5000               # save checkpoint every N steps
-  ckpt_dir: ./checkpoints
+  log_every: 50
+  ckpt_every: 10000
+  ckpt_dir: /export/scratch/ra94len/llamagen_checkpoints
   seed: 0
-  amp: false                     # bfloat16 not supported on Pascal; keep fp32
-
-# ---------------- In-training evaluation ----------------
+  amp: false
 eval:
-  enabled: true                    # set false to disable all eval (e.g. debug)
-  sample_every: 5000               # generate sample grid every N steps (~30 sec)
-  fid_every: 10000                 # compute tracking FID every N steps (~25 min)
-  fid_samples: 1000                # number of samples for tracking FID
-  fid_batch_size: 4                # generation batch size for FID
-  fid_stats_name: imagenet256_val10k  # custom clean-fid stats (precomputed)
-  cfg_scale_samples: 4.0           # CFG for visual grid (higher = sharper)
-  cfg_scale_fid: 1.5               # CFG for FID (lower = more diverse)
-  # Fixed classes for the sample grid. Picked to span concrete categories so
-  # visual progress is easy to see across checkpoints.
-  # 207=golden retriever, 360=lemur, 387=lesser panda, 933=cheeseburger,
-  # 980=volcano, 250=husky, 417=balloon, 33=loggerhead turtle
-  sample_classes: [207, 360, 387, 933, 980, 250, 417, 33]
-  sample_seed: 0                   # fixed seed for reproducible grids
-  fid_seed: 1                      # FID seed (different from grid seed)
+  enabled: true
+  sample_every: 5000
+  fid_every: 10000
+  fid_samples: 1000
+  fid_batch_size: 4
+  fid_stats_name: imagenet256_val10k
+  cfg_scale_samples: 4.0
+  cfg_scale_fid: 1.5
+  sample_classes:
+  - 207
+  - 360
+  - 387
+  - 933
+  - 980
+  - 250
+  - 417
+  - 33
+  sample_seed: 0
+  fid_seed: 1
   vq_ckpt: /export/home/ra94len/projects/LlamaGen/pretrained_models/vq_ds16_c2i.pt
-  eval_dir: eval_outputs           # base dir; per-run subdir is auto-created
-  sample_at_step_zero: true        # generate a "before" grid at step 0
-  fid_at_step_zero: false          # but skip FID at step 0 (meaningless)
-
+  eval_dir: /export/scratch/ra94len/llamagen_eval_outputs
+  sample_at_step_zero: true
+  fid_at_step_zero: false
 wandb:
   project: repa-llamagen
-  entity: null                   # null -> default (your username)
-  # run_name is auto-generated in train.py from config:
-  #   "baseline-bs32-100k"  or  "repa-prefix-l8-lam2.0-bs32-100k"
+  entity: null

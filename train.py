@@ -15,6 +15,14 @@ Don't change the config — DDP will share the same per_gpu_batch_size.
 
 In-training eval (sample grids + tracking FID) is controlled by the `eval:`
 section of config.yaml.  Only rank 0 runs eval to avoid redundant work.
+
+Learning-rate schedule is selected by optim.schedule:
+    'constant' -> warmup to peak, then hold (LlamaGen recipe)
+    'cosine'   -> warmup, then cosine decay to cosine_decay_to * peak
+
+Alignment loss (REPA) is `1 - cosine_similarity` in [0, 2], so the total
+loss (lm + lambda*align) is always >= the LM loss. The raw cosine similarity
+is logged separately as metrics/cos_sim (in [-1, 1], higher = more aligned).
 """
 from __future__ import annotations
 
@@ -76,14 +84,35 @@ def cleanup_distributed():
 # --------------------------------------------------------------- LR schedule
 
 def lr_at_step(step: int, cfg: dict) -> float:
-    """Linear warmup, then cosine decay to `cosine_decay_to * peak_lr`."""
+    """Learning rate at a given step.
+
+    Two schedules, selected by cfg['optim']['schedule']:
+
+      'constant' (LlamaGen recipe):
+          linear warmup from 0 -> peak over warmup_steps, then HOLD at peak
+          for the rest of training. No decay.
+
+      'cosine' (previous behavior):
+          linear warmup, then cosine decay from peak down to
+          cosine_decay_to * peak by max_steps.
+
+    Defaults to 'cosine' if the key is absent, so older configs still work.
+    """
     peak = cfg["optim"]["lr"]
     warmup = cfg["optim"]["warmup_steps"]
     total = cfg["optim"]["max_steps"]
-    floor = cfg["optim"]["cosine_decay_to"]
+    schedule = cfg["optim"].get("schedule", "cosine")
 
+    # Warmup is shared by both schedules.
     if step < warmup:
         return peak * (step + 1) / warmup
+
+    if schedule == "constant":
+        # Hold at peak after warmup — matches LlamaGen.
+        return peak
+
+    # Cosine decay (unchanged from before).
+    floor = cfg["optim"]["cosine_decay_to"]
     progress = (step - warmup) / max(1, total - warmup)
     progress = min(max(progress, 0.0), 1.0)
     return peak * (floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress)))
@@ -92,14 +121,20 @@ def lr_at_step(step: int, cfg: dict) -> float:
 # ----------------------------------------------------- run-name construction
 
 def build_run_name(cfg: dict, world_size: int) -> str:
-    """Make a descriptive run name so wandb runs are easy to compare."""
+    """Make a descriptive run name so wandb runs are easy to compare.
+
+    A non-zero training seed is appended as `-seed<N>` so that seed-repeat
+    runs do not collide with the seed-0 run (same checkpoint dir / wandb name).
+    """
     eff_bs = cfg["optim"]["per_gpu_batch_size"] * world_size
     steps_k = cfg["optim"]["max_steps"] // 1000
+    seed = cfg["train"].get("seed", 0)
+    seed_suffix = f"-seed{seed}" if seed != 0 else ""
     if cfg["use_repa"]:
         r = cfg["repa"]
         return (f"repa-{r['mask']}-l{r['align_layer']}-lam{r['lambda_align']}"
-                f"-bs{eff_bs}-{steps_k}k")
-    return f"baseline-bs{eff_bs}-{steps_k}k"
+                f"-bs{eff_bs}-{steps_k}k{seed_suffix}")
+    return f"baseline-bs{eff_bs}-{steps_k}k{seed_suffix}"
 
 
 # --------------------------------------------------------------- eval helper
@@ -173,6 +208,10 @@ def maybe_run_eval(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--resume", default=None,
+                        help="Path to a checkpoint .pt to resume from "
+                             "(restores model, optimizer, step). If omitted, "
+                             "train from scratch.")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -228,6 +267,23 @@ def main():
         betas=tuple(cfg["optim"]["betas"]),
     )
 
+    # ----- resume from checkpoint (optional) -----
+    # Restores model weights, optimizer state, REPA projector (if present),
+    # and the step counter, so a crashed run continues where it left off.
+    start_step = 0
+    if args.resume is not None:
+        if not os.path.exists(args.resume):
+            raise FileNotFoundError(f"--resume path not found: {args.resume}")
+        ckpt = torch.load(args.resume, map_location=device)
+        (model.module if world_size > 1 else model).load_state_dict(ckpt["model"])
+        if "opt" in ckpt:
+            opt.load_state_dict(ckpt["opt"])
+        if repa_loss_module is not None and "repa" in ckpt:
+            repa_loss_module.load_state_dict(ckpt["repa"])
+        start_step = int(ckpt.get("step", 0))
+        if is_main(rank):
+            print(f"[rank 0] RESUMED from {args.resume} at step {start_step}")
+
     # ----- data -----
     loader = make_dataloader(
         shards_root=cfg["data"]["shards_root"],
@@ -258,6 +314,8 @@ def main():
         print(f"[rank 0] world_size: {world_size}")
         print(f"[rank 0] effective batch: {cfg['optim']['per_gpu_batch_size'] * world_size}")
         print(f"[rank 0] use_repa: {cfg['use_repa']}")
+        print(f"[rank 0] lr schedule: {cfg['optim'].get('schedule', 'cosine')} "
+              f"(peak {cfg['optim']['lr']:.1e}, warmup {cfg['optim']['warmup_steps']})")
 
     # ----- Eval setup (rank 0 only) -----
     eval_cfg = cfg.get("eval", {"enabled": False})
@@ -274,7 +332,9 @@ def main():
               f"fid_samples={eval_cfg['fid_samples']}")
 
     # ----- Optional step-0 eval ("before" picture) -----
-    if (eval_cfg.get("enabled", False)
+    # Skip entirely on resume — the "before" picture only makes sense from scratch.
+    if (start_step == 0
+            and eval_cfg.get("enabled", False)
             and is_main(rank)
             and vq_model is not None
             and eval_cfg.get("sample_at_step_zero", False)):
@@ -293,7 +353,8 @@ def main():
             print(f"[rank 0] step-0 sample grid -> {grid_path}")
         except Exception as e:
             print(f"[rank 0] step-0 eval failed: {e}")
-    if (eval_cfg.get("enabled", False)
+    if (start_step == 0
+            and eval_cfg.get("enabled", False)
             and is_main(rank)
             and vq_model is not None
             and eval_cfg.get("fid_at_step_zero", False)):
@@ -321,9 +382,9 @@ def main():
     model.train()
     if repa_loss_module is not None:
         repa_loss_module.train()
-    step = 0
+    step = start_step
     t0 = time.time()
-    running = {"lm": 0.0, "align": 0.0, "total": 0.0, "n": 0}
+    running = {"lm": 0.0, "align": 0.0, "total": 0.0, "cos_sim": 0.0, "n": 0}
     max_steps = cfg["optim"]["max_steps"]
     log_every = cfg["train"]["log_every"]
     ckpt_every = cfg["train"]["ckpt_every"]
@@ -363,10 +424,12 @@ def main():
             # Align against the first 255 DINO patches; fp32 for stable cosine
             n_img = h_img.shape[1]
             y_target = y_dino[:, :n_img, :].float()
-            align_loss = repa_loss_module(h_img, y_target)
+            # align_loss is in [0, 2] (1 - cos); align_cos_sim is in [-1, 1].
+            align_loss, align_cos_sim = repa_loss_module(h_img, y_target)
             total = lm_loss + cfg["repa"]["lambda_align"] * align_loss
         else:
             align_loss = torch.tensor(0.0, device=device)
+            align_cos_sim = torch.tensor(0.0, device=device)
             total = lm_loss
 
         total.backward()
@@ -377,6 +440,7 @@ def main():
         running["lm"] += lm_loss.item()
         running["align"] += align_loss.item()
         running["total"] += total.item()
+        running["cos_sim"] += align_cos_sim.item()
         running["n"] += 1
 
         if (step + 1) % log_every == 0 and is_main(rank):
@@ -386,20 +450,22 @@ def main():
             metrics = {
                 "step": step + 1,
                 "loss/lm": running["lm"] / n,
-                "loss/align": running["align"] / n,
-                "loss/total": running["total"] / n,
+                "loss/align": running["align"] / n,        # [0, 2], lower = aligned
+                "loss/total": running["total"] / n,        # always >= loss/lm
+                "metrics/cos_sim": running["cos_sim"] / n,  # [-1, 1], higher = aligned
                 "lr": lr,
                 "throughput/imgs_per_sec": ips,
             }
             print(f"step {step+1:>7d} | "
                   f"lm {metrics['loss/lm']:.4f} | "
-                  f"align {metrics['loss/align']:+.4f} | "
+                  f"align {metrics['loss/align']:.4f} | "
+                  f"cos {metrics['metrics/cos_sim']:+.4f} | "
                   f"total {metrics['loss/total']:.4f} | "
                   f"lr {lr:.2e} | "
                   f"{ips:.0f} img/s")
             if use_wandb:
                 wandb.log(metrics, step=step + 1)
-            running = {"lm": 0.0, "align": 0.0, "total": 0.0, "n": 0}
+            running = {"lm": 0.0, "align": 0.0, "total": 0.0, "cos_sim": 0.0, "n": 0}
             t0 = time.time()
 
         if (step + 1) % ckpt_every == 0 and is_main(rank):
@@ -445,7 +511,7 @@ def main():
                        and (step + 1) % eval_cfg["fid_every"] == 0)
             if sample_hit or fid_hit:
                 t0 = time.time()
-                running = {"lm": 0.0, "align": 0.0, "total": 0.0, "n": 0}
+                running = {"lm": 0.0, "align": 0.0, "total": 0.0, "cos_sim": 0.0, "n": 0}
 
         step += 1
 
